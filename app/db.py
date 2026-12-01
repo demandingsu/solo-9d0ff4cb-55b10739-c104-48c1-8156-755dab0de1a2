@@ -77,9 +77,39 @@ CREATE TABLE IF NOT EXISTS dispatch_items (
     UNIQUE (dispatch_id, position)
 );
 
+-- 播放器回执：一场播出里，按回执号报送、可整份更正的下发单实播区间。
+-- 同一场次只认首次受理的下发单：一旦受理，后续换单一律拒收。
+CREATE TABLE IF NOT EXISTS playback_receipts (
+    receipt_no      TEXT PRIMARY KEY,           -- 回执号（整份更正/重发用同一号）
+    session_no      TEXT NOT NULL,              -- 场次号
+    delivery_no     TEXT NOT NULL REFERENCES dispatches(delivery_no),
+    revision        INTEGER NOT NULL DEFAULT 1
+                    CHECK (revision >= 1),      -- 首次受理为 1，每次整份更正 +1
+    received_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    updated_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+);
+
+-- 回执内按节目时间线计的已播区间（半开）。
+CREATE TABLE IF NOT EXISTS receipt_spans (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    receipt_no      TEXT NOT NULL
+                    REFERENCES playback_receipts(receipt_no) ON DELETE CASCADE,
+    start_ms        INTEGER NOT NULL CHECK (start_ms >= 0),
+    end_ms          INTEGER NOT NULL CHECK (end_ms > start_ms)
+);
+
+-- 每场次首次受理的下发单（场内换单由代码拒收）。
+CREATE TABLE IF NOT EXISTS session_dispatches (
+    session_no      TEXT PRIMARY KEY,
+    delivery_no     TEXT NOT NULL REFERENCES dispatches(delivery_no)
+);
+
 CREATE INDEX IF NOT EXISTS idx_items_playlist ON playlist_items(playlist_id, position);
 CREATE INDEX IF NOT EXISTS idx_recalls_recording ON recalls(recording_id, status, start_ms);
 CREATE INDEX IF NOT EXISTS idx_dispatch_items_dispatch ON dispatch_items(dispatch_id, position);
+CREATE INDEX IF NOT EXISTS idx_dispatch_items_recording ON dispatch_items(recording_id);
+CREATE INDEX IF NOT EXISTS idx_receipts_session ON playback_receipts(session_no);
+CREATE INDEX IF NOT EXISTS idx_receipt_spans_receipt ON receipt_spans(receipt_no, start_ms);
 """
 
 

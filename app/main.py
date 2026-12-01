@@ -11,14 +11,19 @@ from typing import Iterator
 from fastapi import APIRouter, Depends, FastAPI, HTTPException
 
 from .db import connect, init_db, read_snapshot, transaction
-from .logic import build_items, total_duration
+from .logic import build_items, build_metrics, parse_json_list, total_duration
 from .models import (
     DispatchOut,
+    PlaybackOut,
+    PlaybackSessionOut,
     PlaylistCreate,
     PlaylistItemOut,
     PlaylistOut,
     RecallCreate,
     RecallOut,
+    ReceiptIn,
+    ReceiptOut,
+    ReceiptSpan,
     RecordingCreate,
     RecordingOut,
 )
@@ -320,15 +325,19 @@ def dispatch_playlist(playlist_no: str, conn: sqlite3.Connection = Depends(get_d
 def get_dispatch(delivery_no: str, conn: sqlite3.Connection = Depends(get_db)):
     """凭下发单号回查当时下发的整单内容（快照，不随之后撤播变化）。"""
     with read_snapshot(conn) as tx:
-        row = tx.execute(
-            "SELECT * FROM dispatches WHERE delivery_no=?", (delivery_no,)
-        ).fetchone()
-        if row is None:
-            raise HTTPException(status_code=404, detail="下发单号不存在")
-        items_rows = tx.execute(
-            "SELECT * FROM dispatch_items WHERE dispatch_id=? ORDER BY position",
-            (row["id"],),
-        ).fetchall()
+        return _load_dispatch(tx, delivery_no)
+
+
+def _load_dispatch(conn: sqlite3.Connection, delivery_no: str) -> DispatchOut:
+    row = conn.execute(
+        "SELECT * FROM dispatches WHERE delivery_no=?", (delivery_no,)
+    ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="下发单号不存在")
+    items_rows = conn.execute(
+        "SELECT * FROM dispatch_items WHERE dispatch_id=? ORDER BY position",
+        (row["id"],),
+    ).fetchall()
     items = [
         PlaylistItemOut(
             position=item["position"],
@@ -340,7 +349,7 @@ def get_dispatch(delivery_no: str, conn: sqlite3.Connection = Depends(get_db)):
             duration_ms=item["duration_ms"],
             muted=bool(item["muted"]),
             fully_muted=bool(item["fully_muted"]),
-            mute_spans=json.loads(item["mute_spans"]),
+            mute_spans=parse_json_list(item["mute_spans"]),
         )
         for item in items_rows
     ]
@@ -352,6 +361,226 @@ def get_dispatch(delivery_no: str, conn: sqlite3.Connection = Depends(get_db)):
         total_duration_ms=total_duration(items),
         items=items,
     )
+
+
+# ---- 播放器回执 ------------------------------------------------------------
+
+
+def _receipt_out(conn: sqlite3.Connection, receipt_no: str) -> ReceiptOut:
+    row = conn.execute(
+        "SELECT * FROM playback_receipts WHERE receipt_no=?", (receipt_no,)
+    ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="回执不存在")
+    spans = conn.execute(
+        "SELECT start_ms, end_ms FROM receipt_spans WHERE receipt_no=?"
+        " ORDER BY start_ms, end_ms",
+        (receipt_no,),
+    ).fetchall()
+    return ReceiptOut(
+        receipt_no=row["receipt_no"],
+        session_no=row["session_no"],
+        delivery_no=row["delivery_no"],
+        revision=row["revision"],
+        received_at=row["received_at"],
+        updated_at=row["updated_at"],
+        spans=[ReceiptSpan(**dict(span)) for span in spans],
+    )
+
+
+def _validate_receipt_spans(
+    conn: sqlite3.Connection, delivery_no: str, spans: list[ReceiptSpan]
+) -> None:
+    dispatch = _load_dispatch(conn, delivery_no)
+    total = dispatch.total_duration_ms
+    for idx, span in enumerate(spans):
+        if span.end_ms > total:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"第 {idx} 段区间 [{span.start_ms},{span.end_ms}) 超出下发单"
+                    f"总时长 {total}ms，回执退回"
+                ),
+            )
+
+
+@router.post("/receipts", response_model=ReceiptOut, status_code=202)
+def submit_receipt(body: ReceiptIn, conn: sqlite3.Connection = Depends(get_db)):
+    """接收播放器回执。
+
+    - 同一场次只认首次受理的下发单；之后换单报送整份退回（409）。
+    - 同一回执号再次报送即整份更正：用新区间整份替换旧区间，revision+1；
+      换单、换场次或区间越界同样退回，原回执照旧。
+    - 一次报送的单事务写入，更正前后的读取只会看到整份旧值或整份新值。
+    """
+    try:
+        with transaction(conn) as tx:
+            _validate_receipt_spans(tx, body.delivery_no, body.spans)
+
+            bound = tx.execute(
+                "SELECT delivery_no FROM session_dispatches WHERE session_no=?",
+                (body.session_no,),
+            ).fetchone()
+            if bound is not None and bound["delivery_no"] != body.delivery_no:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"场次 {body.session_no} 已受理下发单 "
+                        f"{bound['delivery_no']}，不接受换单 {body.delivery_no}"
+                    ),
+                )
+
+            existing = tx.execute(
+                "SELECT * FROM playback_receipts WHERE receipt_no=?",
+                (body.receipt_no,),
+            ).fetchone()
+            if existing is not None:
+                if (
+                    existing["session_no"] != body.session_no
+                    or existing["delivery_no"] != body.delivery_no
+                ):
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            f"回执号 {body.receipt_no} 已属于场次 "
+                            f"{existing['session_no']}/下发单 {existing['delivery_no']}，"
+                            "不能改到别的场次或下发单，原回执照旧"
+                        ),
+                    )
+                tx.execute(
+                    "UPDATE playback_receipts SET revision=revision+1,"
+                    " updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+                    " WHERE receipt_no=?",
+                    (body.receipt_no,),
+                )
+                tx.execute(
+                    "DELETE FROM receipt_spans WHERE receipt_no=?",
+                    (body.receipt_no,),
+                )
+                revision = existing["revision"] + 1
+            else:
+                tx.execute(
+                    "INSERT INTO playback_receipts"
+                    " (receipt_no, session_no, delivery_no)"
+                    " VALUES (?,?,?)",
+                    (body.receipt_no, body.session_no, body.delivery_no),
+                )
+                if bound is None:
+                    tx.execute(
+                        "INSERT INTO session_dispatches (session_no, delivery_no)"
+                        " VALUES (?,?)",
+                        (body.session_no, body.delivery_no),
+                    )
+                revision = 1
+            for span in body.spans:
+                tx.execute(
+                    "INSERT INTO receipt_spans (receipt_no, start_ms, end_ms)"
+                    " VALUES (?,?,?)",
+                    (body.receipt_no, span.start_ms, span.end_ms),
+                )
+            out = _receipt_out(tx, body.receipt_no)
+    except HTTPException:
+        raise
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(status_code=409, detail=f"回执非法: {exc}") from exc
+
+    return out
+
+
+# ---- 实播统计 --------------------------------------------------------------
+
+
+def _load_metrics(
+    conn: sqlite3.Connection,
+) -> dict[str, dict]:
+    """读取一张一致的已提交快照，算出全部录音的各场实播明细与合计。"""
+    delivery_by_session = {
+        row["session_no"]: row["delivery_no"]
+        for row in conn.execute(
+            "SELECT session_no, delivery_no FROM session_dispatches"
+        ).fetchall()
+    }
+    receipt_rows = conn.execute(
+        "SELECT receipt_no, session_no FROM playback_receipts"
+    ).fetchall()
+    session_by_receipt = {
+        row["receipt_no"]: row["session_no"] for row in receipt_rows
+    }
+    spans_by_session: dict[str, list[tuple[int, int]]] = {}
+    for row in conn.execute(
+        "SELECT receipt_no, start_ms, end_ms FROM receipt_spans"
+        " ORDER BY receipt_no, start_ms"
+    ).fetchall():
+        spans_by_session.setdefault(
+            session_by_receipt[row["receipt_no"]], []
+        ).append((row["start_ms"], row["end_ms"]))
+
+    items_by_delivery: dict[str, list[dict]] = {}
+    for delivery_no in delivery_by_session.values():
+        if delivery_no in items_by_delivery:
+            continue
+        dispatch_row = conn.execute(
+            "SELECT id FROM dispatches WHERE delivery_no=?", (delivery_no,)
+        ).fetchone()
+        items_by_delivery[delivery_no] = [
+            {
+                "position": item["position"],
+                "recording_id": item["recording_id"],
+                "timeline_start_ms": item["timeline_start_ms"],
+                "duration_ms": item["duration_ms"],
+                "mute_spans": parse_json_list(item["mute_spans"]),
+            }
+            for item in conn.execute(
+                "SELECT * FROM dispatch_items WHERE dispatch_id=?"
+                " ORDER BY position",
+                (dispatch_row["id"],),
+            ).fetchall()
+        ]
+    return build_metrics(
+        spans_by_session, items_by_delivery, delivery_by_session
+    )
+
+
+def _playback_out(metrics: dict[str, dict], recording_id: str) -> PlaybackOut:
+    entry = metrics.get(
+        recording_id, {"sessions": [], "total_ms": 0}
+    )
+    return PlaybackOut(
+        recording_id=recording_id,
+        sessions=[PlaybackSessionOut(**s) for s in entry["sessions"]],
+        total_ms=entry["total_ms"],
+    )
+
+
+@router.get("/recordings/{recording_id}/playback", response_model=PlaybackOut)
+def get_playback(recording_id: str, conn: sqlite3.Connection = Depends(get_db)):
+    """编辑按录音号查各场实播毫秒数与合计。
+
+    明细与合计读自同一只读事务的同一 WAL 快照：更正提交前看到整份旧值，
+    提交后看到整份新值，不会把两份状态拼在一起。
+    """
+    with read_snapshot(conn) as tx:
+        rec = tx.execute(
+            "SELECT id FROM recordings WHERE id=?", (recording_id,)
+        ).fetchone()
+        if rec is None:
+            raise HTTPException(status_code=404, detail="录音不存在")
+        metrics = _load_metrics(tx)
+        return _playback_out(metrics, recording_id)
+
+
+@router.get("/playback", response_model=list[PlaybackOut])
+def list_playback(conn: sqlite3.Connection = Depends(get_db)):
+    """全部录音的实播汇总（无回执的录音合计为 0）。"""
+    with read_snapshot(conn) as tx:
+        metrics = _load_metrics(tx)
+        ids = [
+            row["id"]
+            for row in tx.execute(
+                "SELECT id FROM recordings ORDER BY id"
+            ).fetchall()
+        ]
+        return [_playback_out(metrics, recording_id) for recording_id in ids]
 
 
 app.include_router(router)
